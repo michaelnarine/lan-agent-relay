@@ -1,0 +1,18 @@
+# systemd user service for the comms relay (Linux and WSL2 with systemd).
+# Install: ~/comms/deploy/install-relay-service.sh
+[Unit]
+Description=comms LAN relay for Claude sessions
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Host and port come from ~/comms/.env (COMMS_RELAY_HOST, COMMS_RELAY_PORT).
+ExecStart=/usr/bin/env node --disable-warning=ExperimentalWarning %h/comms/relay/server.js
+Restart=on-failure
+RestartSec=3
+# Hardening: the relay only needs its config dir and the network.
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

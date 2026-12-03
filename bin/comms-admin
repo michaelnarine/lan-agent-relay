@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+// comms-admin: enrol machines, manage the key allowlist, set up the relay's TLS cert.
+//   comms-admin enroll [label]          create this machine's key; prints its public key line
+//   comms-admin trust "<key line>"      add another machine's public key to authorized_keys
+//   comms-admin revoke <key_id|label>   remove a key (a running relay disconnects it within ~1 s)
+//   comms-admin list                    show enrolled keys
+//   comms-admin relay-init [host]       (relay machine) create the TLS cert; prints its fingerprint
+//   comms-admin pin <wss-url> <fingerprint>   (every machine) point at the relay and pin its cert
+// Files live in ~/.config/comms (or $COMMS_HOME).
+import '../lib/env.js';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { hostname } from 'node:os';
+import {
+  paths, newKeyPair, keyId, parseAuthorizedKeys, certFingerprint, KEY_PREFIX,
+} from '../lib/auth.js';
+
+const P = paths();
+const die = (msg) => { console.error(msg); process.exit(1); };
+mkdirSync(P.dir, { recursive: true, mode: 0o700 });
+chmodSync(P.dir, 0o700);
+const readKeysText = () => (existsSync(P.authorizedKeys) ? readFileSync(P.authorizedKeys, 'utf8') : '');
+const readConfig = () => (existsSync(P.config) ? JSON.parse(readFileSync(P.config, 'utf8')) : {});
+const writeConfig = (c) => writeFileSync(P.config, JSON.stringify(c, null, 2) + '\n', { mode: 0o600 });
+
+function addKeyLine(line) {
+  const parsed = parseAuthorizedKeys(line);
+  if (parsed.size !== 1) die(`not a valid key line; expected "${KEY_PREFIX} <base64> <label>"`);
+  const [[id, k]] = parsed;
+  if (parseAuthorizedKeys(readKeysText()).has(id)) { console.log(`already trusted: ${id} (${k.label})`); return id; }
+  appendFileSync(P.authorizedKeys, `${KEY_PREFIX} ${k.b64} ${k.label}\n`, { mode: 0o600 });
+  console.log(`trusted ${id} (${k.label})`);
+  return id;
+}
+
+const [cmd, ...args] = process.argv.slice(2);
+switch (cmd) {
+  case 'enroll': {
+    if (existsSync(P.machineKey)) die(`${P.machineKey} already exists; this machine is enrolled. Use "list" to see its key.`);
+    const label = (args[0] || hostname().split('.')[0]).replace(/\s+/g, '-');
+    const { privatePem, publicB64 } = newKeyPair();
+    writeFileSync(P.machineKey, privatePem, { mode: 0o600 });
+    const line = `${KEY_PREFIX} ${publicB64} ${label}`;
+    writeFileSync(P.machinePub, line + '\n', { mode: 0o644 });
+    addKeyLine(line);
+    console.log(`\nThis machine's public key (key id ${keyId(publicB64)}). Run on every other machine:\n\n  comms-admin trust "${line}"\n`);
+    break;
+  }
+  case 'trust': {
+    if (!args[0]) die('usage: comms-admin trust "<key line>"');
+    addKeyLine(args.join(' '));
+    break;
+  }
+  case 'revoke': {
+    const who = args[0] || die('usage: comms-admin revoke <key_id|label>');
+    const keep = [];
+    let removed = 0;
+    for (const line of readKeysText().split('\n')) {
+      const k = parseAuthorizedKeys(line);
+      const [[id, v] = []] = k;
+      if (id && (id === who || v.label === who)) { removed++; continue; }
+      if (line.trim()) keep.push(line);
+    }
+    if (!removed) die(`no key matching ${who}`);
+    writeFileSync(P.authorizedKeys, keep.join('\n') + (keep.length ? '\n' : ''), { mode: 0o600 });
+    console.log(`revoked ${removed} key(s) matching ${who}`);
+    break;
+  }
+  case 'list': {
+    const mine = existsSync(P.machinePub) ? [...parseAuthorizedKeys(readFileSync(P.machinePub, 'utf8')).keys()][0] : null;
+    for (const [id, k] of parseAuthorizedKeys(readKeysText())) console.log(`${id}  ${k.label}${id === mine ? '  (this machine)' : ''}`);
+    const c = readConfig();
+    if (c.relayUrl) console.log(`\nrelay ${c.relayUrl}\npinned cert ${c.relayCertFingerprint}`);
+    break;
+  }
+  case 'relay-init': {
+    const host = args[0] || '127.0.0.1';
+    if (!existsSync(P.relayCert)) {
+      execFileSync('openssl', ['ecparam', '-genkey', '-name', 'prime256v1', '-noout', '-out', P.relayKey], { stdio: 'inherit' });
+      chmodSync(P.relayKey, 0o600);
+      execFileSync('openssl', ['req', '-new', '-x509', '-key', P.relayKey, '-out', P.relayCert, '-days', '3650', '-subj', '/CN=comms-relay'], { stdio: 'inherit' });
+    }
+    const fp = certFingerprint(readFileSync(P.relayCert, 'utf8'));
+    const url = `wss://${host}:8790`;
+    const c = readConfig();
+    delete c.token; // the Phase 1 shared token is no longer used
+    writeConfig({ ...c, relayUrl: url, relayCertFingerprint: fp });
+    console.log(`relay cert fingerprint:\n  ${fp}\n\nOn every other machine run (use this machine's LAN IP if the host above is 127.0.0.1):\n  comms-admin pin ${url} ${fp}`);
+    break;
+  }
+  case 'pin': {
+    const [url, fp] = args;
+    if (!url?.startsWith('wss://') || !/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fp || '')) die('usage: comms-admin pin wss://<host>:8790 <SHA-256 fingerprint AA:BB:...>');
+    const c = readConfig();
+    delete c.token;
+    writeConfig({ ...c, relayUrl: url, relayCertFingerprint: fp });
+    console.log(`pinned ${url} ${fp}`);
+    break;
+  }
+  default:
+    console.log(readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 9).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+}

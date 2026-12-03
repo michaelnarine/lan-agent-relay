@@ -1,0 +1,12 @@
+node_modules/
+*.log
+.DS_Store
+
+# machine-specific settings and local copies
+.env
+channel-test/mcp.json
+*.db
+*.db-*
+*.key
+*.pem
+*.crt

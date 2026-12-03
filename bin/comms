@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Start a Claude session on the comms network:  comms <name> [extra claude args...]
+# Works with macOS's bash 3.2 and on Linux/WSL.
+set -euo pipefail
+
+name="${1:-}"
+if [[ ! "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]]; then
+  echo "usage: comms <name> [claude args...]   (name: letters, digits, _ or -, up to 32)" >&2
+  exit 2
+fi
+shift
+
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  link="$(readlink "$src")"
+  case "$link" in /*) src="$link" ;; *) src="$(dirname "$src")/$link" ;; esac
+done
+root="$(cd "$(dirname "$src")/.." && pwd)"
+
+# JSON-escape paths (backslashes, then quotes); bash 3.2-compatible.
+json_escape() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+shim="$(json_escape "$root/shim/server.js")"
+cwd="$(json_escape "$PWD")"
+mcp_config="{\"mcpServers\":{\"comms\":{\"command\":\"node\",\"args\":[\"--disable-warning=ExperimentalWarning\",\"$shim\"],\"env\":{\"COMMS_NAME\":\"$name\",\"COMMS_CWD\":\"$cwd\"}}}}"
+
+exec claude \
+  --mcp-config "$mcp_config" \
+  --dangerously-load-development-channels server:comms \
+  --allowedTools mcp__comms__send mcp__comms__reply mcp__comms__list_sessions mcp__comms__read_inbox \
+  "$@"

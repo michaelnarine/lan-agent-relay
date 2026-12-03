@@ -1,0 +1,12 @@
+{
+  "name": "comms",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "ws": "^8.23.1"
+  },
+  "license": "MIT"
+}
