@@ -15,6 +15,7 @@ import {
   paths, parseAuthorizedKeys, authPayload, msgPayload, verifyB64, certFingerprint,
   NAME_RE, MAX_AGE_MS, MAX_SKEW_MS,
 } from '../lib/auth.js';
+import { filePayload, decodeChunk, CHUNK_SIZE } from '../lib/files.js';
 
 const HOP_LIMIT = 4;
 const RATE_PER_MIN = 10;
@@ -50,6 +51,9 @@ export function startRelay({
   const known = store.loadKnown();  // name -> { key_id, machine, cwd, lastSeen } (persisted)
   const rate = new Map();           // name -> [timestamps]
   const startedAt = Date.now();
+  const dataConns = new Map();      // name -> ws: second connection per session, binary file chunks only
+  const transfers = new Map();      // transfer_id -> active transfer (metadata only)
+  const recentTransfers = [];       // finished transfers, newest last
   const stats = { delivered: 0, queued: 0, rejected: 0, authFailures: 0 };
   const events = [];                // recent metadata for the status page; never message text
   const event = (kind, detail = {}) => { events.push({ at: Date.now(), kind, ...detail }); if (events.length > 200) events.shift(); };
@@ -90,6 +94,25 @@ export function startRelay({
     return { name, result: 'forgotten', dropped };
   }
 
+  // --- file transfers: the relay checks and forwards, it never stores file data ---
+  const publicTransfer = (t) => ({ id: t.id, from: t.from, to: t.to, name: t.name, size: t.size, forwarded: t.forwarded, acked: t.acked,
+    state: t.state, reason: t.reason ?? null, startedAt: t.startedAt, endedAt: t.endedAt ?? null });
+  function endTransfer(t, state, reason) {
+    if (!transfers.has(t.id)) return;
+    Object.assign(t, { state, reason, endedAt: Date.now() });
+    transfers.delete(t.id);
+    recentTransfers.push(publicTransfer(t));
+    if (recentTransfers.length > 20) recentTransfers.shift();
+    const secs = (t.endedAt - t.startedAt) / 1000;
+    log(`transfer ${t.id} ${t.from} -> ${t.to} ${state}${reason ? ` (${reason})` : ''} ${t.forwarded} bytes in ${secs.toFixed(1)} s`);
+    event(`transfer_${state}`, { from: t.from, to: t.to, name: t.name, size: t.size, secs: Math.round(secs * 10) / 10, reason });
+  }
+  function abortTransfer(t, reason, except) {
+    for (const n of [t.from, t.to]) if (n !== except) { const s = sessions.get(n); if (s) send(s.ws, { type: 'file_abort', transfer_id: t.id, reason }); }
+    endTransfer(t, 'aborted', reason);
+  }
+  const abortTransfersOf = (name, reason) => { for (const t of [...transfers.values()]) if (t.from === name || t.to === name) abortTransfer(t, reason, name); };
+
   // Snapshot for the status page (loopback only). Metadata only, no message text.
   function status() {
     const now = Date.now();
@@ -115,6 +138,7 @@ export function startRelay({
       now,
       relay: { startedAt, listen: `${host}:${https.address()?.port}`, fingerprint, ...stats, pendingTotal: list.reduce((a, s) => a + s.pending, 0) },
       machines, sessions: list, events: events.slice(-60).reverse(),
+      transfers: { active: [...transfers.values()].map(publicTransfer), recent: [...recentTransfers].reverse() },
     };
   }
 
@@ -137,7 +161,8 @@ export function startRelay({
     const addr = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
     if (!isLanAddress(addr)) { log(`refused non-LAN ${addr}`); event('refused_non_lan', { addr }); ws.close(1008, 'lan only'); return; }
     let me = null;
-    let pending = null; // { key_id, name, machine, cwd, nonce } between hello and auth
+    let pending = null; // { key_id, name, machine, cwd, nonce, channel } between hello and auth
+    let role = 'control'; // or 'data': a session's second connection, for file chunks only
     const fail = (error) => { send(ws, { type: 'error', error }); ws.close(1008, error); };
     const authTimer = setTimeout(() => { if (!me) fail('auth_timeout'); }, AUTH_TIMEOUT_MS);
     ws.alive = Date.now();
@@ -146,7 +171,23 @@ export function startRelay({
       if (me && known.has(me)) { known.get(me).lastSeen = ws.alive; store.touch(me, ws.alive); }
     });
 
-    ws.on('message', (raw) => {
+    // Binary frames on a data connection: one chunk of an accepted transfer, forwarded in order.
+    function onChunk(raw) {
+      const c = decodeChunk(raw);
+      const t = c && transfers.get(c.transfer_id);
+      if (!t) return;
+      if (t.from !== me || t.state !== 'accepted') return abortTransfer(t, 'unexpected_chunk');
+      if (c.offset !== t.forwarded || !c.data.length || c.data.length > CHUNK_SIZE || t.forwarded + c.data.length > t.size) return abortTransfer(t, 'bad_chunk');
+      const dst = dataConns.get(t.to);
+      if (!dst) return abortTransfer(t, 'recipient_gone');
+      dst.send(raw, { binary: true });
+      t.forwarded += c.data.length;
+      t.lastAt = Date.now();
+    }
+
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return me && role === 'data' ? onChunk(raw) : fail('unexpected_binary');
+      if (me && role === 'data') return; // data connections carry chunks only
       let m;
       try { m = JSON.parse(raw); } catch { return fail('bad_json'); }
 
@@ -155,13 +196,25 @@ export function startRelay({
           if (m.type !== 'hello') return fail('hello_first');
           if (!keys.has(m.key_id)) { log(`unknown key ${m.key_id} from ${addr}`); stats.authFailures++; event('unknown_key', { addr, key_id: String(m.key_id).slice(0, 16) }); return fail('unknown_key'); }
           if (!NAME_RE.test(m.name || '')) return fail('bad_name');
-          pending = { key_id: m.key_id, name: m.name, machine: String(m.machine || '?'), cwd: String(m.cwd || '?'), nonce: randomBytes(32).toString('base64') };
+          pending = { key_id: m.key_id, name: m.name, machine: String(m.machine || '?'), cwd: String(m.cwd || '?'), nonce: randomBytes(32).toString('base64'), channel: m.channel === 'data' ? 'data' : 'control' };
           return send(ws, { type: 'challenge', nonce: pending.nonce });
         }
         if (m.type !== 'auth') return fail('auth_expected');
         const k = keys.get(pending.key_id);
         const ok = k && verifyB64(k.key, authPayload({ nonce: pending.nonce, relayFp: fingerprint, key_id: pending.key_id, name: pending.name }), m.sig);
         if (!ok) { log(`bad auth signature for ${pending.name} from ${addr}`); stats.authFailures++; event('bad_signature', { addr, name: pending.name }); return fail('bad_signature'); }
+        if (pending.channel === 'data') {
+          // A data connection belongs to an already-authenticated session of the same machine.
+          const ctl = sessions.get(pending.name);
+          if (!ctl || ctl.key_id !== pending.key_id) return fail('no_control_session');
+          clearTimeout(authTimer);
+          me = pending.name;
+          role = 'data';
+          const old = dataConns.get(me);
+          if (old && old !== ws) old.close(4001, 'replaced by newer connection');
+          dataConns.set(me, ws);
+          return send(ws, { type: 'welcome_data', name: me });
+        }
         const live = sessions.get(pending.name);
         if (live && live.key_id !== pending.key_id) return fail('name_taken');
         if (live) {
@@ -197,6 +250,43 @@ export function startRelay({
         return;
       }
 
+      if (m.type === 'file_offer') {
+        const reply = (status) => send(ws, { type: 'file_status', transfer_id: m.transfer_id, status });
+        const s = sessions.get(me);
+        const offer = { from: me, key_id: s.key_id, to: m.to, transfer_id: m.transfer_id, name: m.name, size: m.size, sha256: m.sha256, chunk_size: m.chunk_size, ts: m.ts, sig: m.sig };
+        if (typeof m.transfer_id !== 'string' || !/^[0-9a-f-]{36}$/.test(m.transfer_id) || transfers.has(m.transfer_id) || typeof m.to !== 'string' || !Number.isSafeInteger(m.size) || m.size < 0) return reply('rejected_bad_request');
+        if (!verifyB64(keys.get(s.key_id)?.key, filePayload(offer), m.sig)) return reply('rejected_bad_signature');
+        if (Math.abs(Date.now() - m.ts) > MAX_SKEW_MS) return reply('rejected_clock_skew');
+        if (overRate(me)) return reply('rejected_rate_limit');
+        if (!dataConns.has(me)) return reply('sender_not_ready');
+        const target = sessions.get(m.to);
+        if (!target || !dataConns.has(m.to)) return reply(known.has(m.to) ? 'recipient_offline' : 'unknown_recipient');
+        transfers.set(m.transfer_id, { id: m.transfer_id, from: me, to: m.to, name: String(m.name ?? '').slice(0, 200), size: m.size, forwarded: 0, acked: 0, state: 'offered', startedAt: Date.now(), lastAt: Date.now() });
+        send(target.ws, { type: 'file_offer', ...offer });
+        log(`transfer ${m.transfer_id} offered ${me} -> ${m.to} (${m.size} bytes)`);
+        event('transfer_offered', { from: me, to: m.to, name: String(m.name ?? '').slice(0, 200), size: m.size });
+        return reply('offered');
+      }
+
+      if (['file_accept', 'file_reject', 'file_ack', 'file_done'].includes(m.type)) {
+        // From the recipient, about a transfer offered to it; forwarded to the sender.
+        const t = transfers.get(m.transfer_id);
+        if (!t || t.to !== me) return;
+        if (m.type === 'file_accept') { if (t.state !== 'offered') return; t.state = 'accepted'; t.lastAt = Date.now(); }
+        if (m.type === 'file_ack') { t.acked = Number(m.received) || 0; t.lastAt = Date.now(); }
+        const sender = sessions.get(t.from);
+        if (sender) send(sender.ws, { type: m.type, transfer_id: t.id, received: m.received, ok: m.ok, reason: m.reason, path_name: m.path_name, sha256: m.sha256 });
+        if (m.type === 'file_reject') endTransfer(t, 'rejected', String(m.reason || 'rejected'));
+        if (m.type === 'file_done') endTransfer(t, m.ok ? 'done' : 'failed', m.ok ? undefined : String(m.reason || 'failed'));
+        return;
+      }
+
+      if (m.type === 'file_abort') {
+        const t = transfers.get(m.transfer_id);
+        if (t && (t.from === me || t.to === me)) abortTransfer(t, String(m.reason || 'aborted').slice(0, 64), me);
+        return;
+      }
+
       if (m.type === 'send') {
         const relay_ts = Date.now();
         const ack = (status) => {
@@ -226,7 +316,13 @@ export function startRelay({
 
     ws.on('close', () => {
       clearTimeout(authTimer);
+      if (me && role === 'data') {
+        if (dataConns.get(me) === ws) { dataConns.delete(me); abortTransfersOf(me, 'data_connection_closed'); }
+        return;
+      }
       if (me && sessions.get(me)?.ws === ws) {
+        abortTransfersOf(me, 'session_disconnected');
+        dataConns.get(me)?.close(1000, 'control connection closed');
         sessions.delete(me);
         if (known.has(me)) { known.get(me).lastSeen = Date.now(); store.touch(me, Date.now()); }
         log(`- ${me}`);
@@ -236,6 +332,10 @@ export function startRelay({
   });
 
   const timer = setInterval(() => {
+    for (const t of [...transfers.values()]) {
+      const idle = Date.now() - t.lastAt;
+      if ((t.state === 'offered' && idle > 60_000) || idle > 120_000) abortTransfer(t, 'stalled');
+    }
     for (const ws of wss.clients) {
       if (Date.now() - ws.alive > DEAD_MS) { ws.terminate(); continue; }
       ws.ping();

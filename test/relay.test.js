@@ -346,11 +346,15 @@ test('the real shim reconnects when the relay goes silent (half-open socket afte
   const server = createHttpsServer({ cert: readFileSync(certFile), key: readFileSync(keyFile) });
   const wss = new WebSocketServer({ server });
   let logins = 0;
-  wss.on('connection', (ws) => ws.on('message', (raw) => {
-    const m = JSON.parse(raw);
-    if (m.type === 'hello') ws.send(JSON.stringify({ type: 'challenge', nonce: 'n' }));
-    if (m.type === 'auth') { logins++; ws.send(JSON.stringify({ type: 'welcome', name: 'shimtest', label: 'pc', sessions: [] })); }
-  }));
+  wss.on('connection', (ws) => {
+    let channel = 'control';
+    ws.on('message', (raw) => {
+      const m = JSON.parse(raw);
+      if (m.type === 'hello') { channel = m.channel === 'data' ? 'data' : 'control'; ws.send(JSON.stringify({ type: 'challenge', nonce: 'n' })); }
+      if (m.type === 'auth' && channel === 'data') ws.send(JSON.stringify({ type: 'welcome_data', name: 'shimtest' }));
+      if (m.type === 'auth' && channel === 'control') { logins++; ws.send(JSON.stringify({ type: 'welcome', name: 'shimtest', label: 'pc', sessions: [] })); }
+    });
+  });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   writeFileSync(join(home, 'config.json'), JSON.stringify({ relayUrl: `wss://127.0.0.1:${server.address().port}`, relayCertFingerprint: fp }));
   const shim = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../shim/server.js', import.meta.url))], {

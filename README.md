@@ -54,6 +54,17 @@ It never shows message contents. JSON is available at `/api/status`.
    `deploy/windows/comms-wsl-keepalive.vbs` to the Windows Startup folder so WSL runs from logon.
 6. Start sessions: `bin/comms alpha`, `bin/comms beta`.
 
+## File transfers
+
+`send_file(to, path)` streams a file to another online session; `transfers` shows progress.
+
+- The sender signs a manifest (name, size, SHA-256). The receiver checks the signature against its own `authorized_keys`, and checks the SHA-256 of what actually arrived, so a corrupted or altered file is rejected even if the relay were compromised.
+- Chunks (1 MiB) travel on a second authenticated connection, so chat isn't held up. At most 16 MiB is unacknowledged at a time, so memory stays flat and the slowest link sets the pace.
+- The relay checks each chunk belongs to an accepted transfer and arrives in order, and forwards it. It never stores file data. Both sessions must be online.
+- Received files go to `~/comms-inbox/<sender>/` (override with `COMMS_INBOX`). Names are cleaned, existing files are never overwritten, partial files are deleted on failure, and free space is checked first. The size limit is 20 GiB (`COMMS_MAX_FILE_BYTES`).
+- `send_file` always asks for permission, unlike `send`/`reply`, so a message from another session can't get Claude to send files without you agreeing. `COMMS_SEND_ROOTS=/path/a:/path/b` limits which folders can be sent from.
+- Not yet: resuming an interrupted transfer, or holding a file for an offline machine.
+
 ## Housekeeping (on the relay machine)
 - `bin/comms-admin sessions`: list every session name the relay knows, online or offline, with when it was last seen
   and how many messages are waiting for it.

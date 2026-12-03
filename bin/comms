@@ -26,5 +26,5 @@ mcp_config="{\"mcpServers\":{\"comms\":{\"command\":\"node\",\"args\":[\"--disab
 exec claude \
   --mcp-config "$mcp_config" \
   --dangerously-load-development-channels server:comms \
-  --allowedTools mcp__comms__send mcp__comms__reply mcp__comms__list_sessions mcp__comms__read_inbox \
+  --allowedTools mcp__comms__send mcp__comms__reply mcp__comms__list_sessions mcp__comms__read_inbox mcp__comms__transfers \
   "$@"
