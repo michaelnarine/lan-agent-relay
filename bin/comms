@@ -23,8 +23,13 @@ shim="$(json_escape "$root/shim/server.js")"
 cwd="$(json_escape "$PWD")"
 mcp_config="{\"mcpServers\":{\"comms\":{\"command\":\"node\",\"args\":[\"--disable-warning=ExperimentalWarning\",\"$shim\"],\"env\":{\"COMMS_NAME\":\"$name\",\"COMMS_CWD\":\"$cwd\"}}}}"
 
+# send_file must always ask the user, even in auto mode: a command-line `ask` rule
+# overrides auto mode's own decision (verified with Claude Code 2.1.335).
+settings='{"permissions":{"ask":["mcp__comms__send_file"]}}'
+
 exec claude \
   --mcp-config "$mcp_config" \
+  --settings "$settings" \
   --dangerously-load-development-channels server:comms \
   --allowedTools mcp__comms__send mcp__comms__reply mcp__comms__list_sessions mcp__comms__read_inbox mcp__comms__transfers \
   "$@"

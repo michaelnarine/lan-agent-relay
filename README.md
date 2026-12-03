@@ -62,7 +62,7 @@ It never shows message contents. JSON is available at `/api/status`.
 - Chunks (1 MiB) travel on a second authenticated connection, so chat isn't held up. At most 16 MiB is unacknowledged at a time, so memory stays flat and the slowest link sets the pace.
 - The relay checks each chunk belongs to an accepted transfer and arrives in order, and forwards it. It never stores file data. Both sessions must be online.
 - Received files go to `~/comms-inbox/<sender>/` (override with `COMMS_INBOX`). Names are cleaned, existing files are never overwritten, partial files are deleted on failure, and free space is checked first. The size limit is 20 GiB (`COMMS_MAX_FILE_BYTES`).
-- `send_file` always asks for permission, unlike `send`/`reply`, so a message from another session can't get Claude to send files without you agreeing. `COMMS_SEND_ROOTS=/path/a:/path/b` limits which folders can be sent from.
+- `send_file` always asks for permission, unlike `send`/`reply`; the launcher sets an `ask` rule, which also overrides auto mode, so a message from another session can't get Claude to send files without you agreeing. `COMMS_SEND_ROOTS=/path/a:/path/b` limits which folders can be sent from.
 - Not yet: resuming an interrupted transfer, or holding a file for an offline machine.
 
 ## Housekeeping (on the relay machine)
