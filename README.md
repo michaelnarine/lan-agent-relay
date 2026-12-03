@@ -45,6 +45,8 @@ Tests: `npm test`.
 ## Notes
 - The shim waits until the MCP handshake is done, plus 5 s (`COMMS_STARTUP_GRACE_MS`), before connecting to the relay.
   Claude Code ignores channel messages that arrive while it is still starting up.
+- `hops` is the reply depth: a new message has 0 hops, and each reply adds 1 to the message it answers. The relay refuses
+  anything past 4 to stop reply loops between sessions.
 - `send` and `reply` report how long the relay took to answer, and `read_inbox` shows both the sent and relayed times.
 
 ## License
