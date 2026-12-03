@@ -10,6 +10,7 @@ import { readFileSync, watchFile, unwatchFile } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { openStore } from './store.js';
+import { serveUi } from './ui.js';
 import {
   paths, parseAuthorizedKeys, authPayload, msgPayload, verifyB64, certFingerprint,
   NAME_RE, MAX_AGE_MS, MAX_SKEW_MS,
@@ -47,8 +48,13 @@ export function startRelay({
   const sessions = new Map();       // name -> { ws, key_id, machine, cwd, since } (live connections)
   const known = store.loadKnown();  // name -> { key_id, machine, cwd, lastSeen } (persisted)
   const rate = new Map();           // name -> [timestamps]
+  const startedAt = Date.now();
+  const stats = { delivered: 0, queued: 0, rejected: 0, authFailures: 0 };
+  const events = [];                // recent metadata for the status page; never message text
+  const event = (kind, detail = {}) => { events.push({ at: Date.now(), kind, ...detail }); if (events.length > 200) events.shift(); };
 
   const https = createServer({ cert: certPem, key: readFileSync(keyFile) });
+  https.on('request', (req, res) => serveUi(req, res, status));
   const wss = new WebSocketServer({ server: https });
   const send = (ws, obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
 
@@ -67,11 +73,39 @@ export function startRelay({
 
   function forget(name) { known.delete(name); store.forget(name); }
 
+  // Snapshot for the status page (loopback only). Metadata only, no message text.
+  function status() {
+    const now = Date.now();
+    const list = [...known].map(([name, k]) => {
+      const s = sessions.get(name);
+      return {
+        name, key_id: k.key_id, label: keys.get(k.key_id)?.label ?? '(revoked)', host: k.machine, cwd: k.cwd,
+        online: !!s, since: s?.since ?? null, addr: s?.addr ?? null, lastSeen: s ? now : k.lastSeen,
+        pending: store.pendingCount(name),
+      };
+    });
+    const machines = [...keys].map(([key_id, k]) => {
+      const mine = list.filter((s) => s.key_id === key_id);
+      const seen = mine.map((s) => s.lastSeen || 0);
+      return {
+        label: k.label, key_id, online: mine.filter((s) => s.online).length, sessions: mine.length,
+        lastSeen: seen.length ? Math.max(...seen) || null : null,
+        addrs: [...new Set(mine.filter((s) => s.addr).map((s) => s.addr))],
+        hosts: [...new Set(mine.map((s) => s.host))],
+      };
+    });
+    return {
+      now,
+      relay: { startedAt, listen: `${host}:${https.address()?.port}`, fingerprint, ...stats, pendingTotal: list.reduce((a, s) => a + s.pending, 0) },
+      machines, sessions: list, events: events.slice(-60).reverse(),
+    };
+  }
+
   function reloadKeys() {
     try { keys = parseAuthorizedKeys(readFileSync(keysFile, 'utf8')); }
     catch (e) { log(`could not reload ${keysFile}: ${e.message}`); return; }
     for (const [name, s] of sessions) {
-      if (!keys.has(s.key_id)) { log(`revoked: ${name} (${s.key_id})`); s.ws.close(4003, 'key revoked'); }
+      if (!keys.has(s.key_id)) { log(`revoked: ${name} (${s.key_id})`); event('revoked', { name }); s.ws.close(4003, 'key revoked'); }
     }
     for (const [name, k] of known) if (!keys.has(k.key_id)) forget(name);
   }
@@ -83,8 +117,8 @@ export function startRelay({
   const purgeTimer = setInterval(purge, PURGE_MS);
 
   wss.on('connection', (ws, req) => {
-    const addr = req.socket.remoteAddress;
-    if (!isLanAddress(addr)) { log(`refused non-LAN ${addr}`); ws.close(1008, 'lan only'); return; }
+    const addr = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    if (!isLanAddress(addr)) { log(`refused non-LAN ${addr}`); event('refused_non_lan', { addr }); ws.close(1008, 'lan only'); return; }
     let me = null;
     let pending = null; // { key_id, name, machine, cwd, nonce } between hello and auth
     const fail = (error) => { send(ws, { type: 'error', error }); ws.close(1008, error); };
@@ -102,7 +136,7 @@ export function startRelay({
       if (!me) {
         if (!pending) {
           if (m.type !== 'hello') return fail('hello_first');
-          if (!keys.has(m.key_id)) { log(`unknown key ${m.key_id} from ${addr}`); return fail('unknown_key'); }
+          if (!keys.has(m.key_id)) { log(`unknown key ${m.key_id} from ${addr}`); stats.authFailures++; event('unknown_key', { addr, key_id: String(m.key_id).slice(0, 16) }); return fail('unknown_key'); }
           if (!NAME_RE.test(m.name || '')) return fail('bad_name');
           pending = { key_id: m.key_id, name: m.name, machine: String(m.machine || '?'), cwd: String(m.cwd || '?'), nonce: randomBytes(32).toString('base64') };
           return send(ws, { type: 'challenge', nonce: pending.nonce });
@@ -110,21 +144,31 @@ export function startRelay({
         if (m.type !== 'auth') return fail('auth_expected');
         const k = keys.get(pending.key_id);
         const ok = k && verifyB64(k.key, authPayload({ nonce: pending.nonce, relayFp: fingerprint, key_id: pending.key_id, name: pending.name }), m.sig);
-        if (!ok) { log(`bad auth signature for ${pending.name} from ${addr}`); return fail('bad_signature'); }
-        if (sessions.has(pending.name)) return fail('name_taken');
+        if (!ok) { log(`bad auth signature for ${pending.name} from ${addr}`); stats.authFailures++; event('bad_signature', { addr, name: pending.name }); return fail('bad_signature'); }
+        const live = sessions.get(pending.name);
+        if (live && live.key_id !== pending.key_id) return fail('name_taken');
+        if (live) {
+          // Same machine reconnecting (e.g. after sleep, before we noticed the old socket died):
+          // the newest connection wins, and the old one is told it was replaced.
+          log(`${pending.name} reconnected from ${addr}; replacing the old connection`);
+          event('replaced', { name: pending.name, addr });
+          sessions.delete(pending.name);
+          live.ws.close(4001, 'replaced by newer connection');
+        }
         const prev = known.get(pending.name);
         if (prev && prev.key_id !== pending.key_id) return fail('name_owned_by_other_machine');
         clearTimeout(authTimer);
         me = pending.name;
         const info = { key_id: pending.key_id, machine: pending.machine, cwd: pending.cwd, lastSeen: Date.now() };
-        sessions.set(me, { ws, ...info, since: Date.now() });
+        sessions.set(me, { ws, ...info, addr, since: Date.now() });
         known.set(me, info);
         store.saveKnown(me, info);
         log(`+ ${me} (${k.label}, ${pending.machine}) from ${addr}`);
+        event('connected', { name: me, machine: k.label, addr });
         send(ws, { type: 'welcome', name: me, label: k.label, sessions: listing() });
         const backlog = store.pendingFor(me).filter((d) => Date.now() - d.ts < MAX_AGE_MS);
         for (const d of backlog) send(ws, { ...d, relay_ts: Date.now(), redelivery: true });
-        if (backlog.length) log(`resent ${backlog.length} pending message(s) to ${me}`);
+        if (backlog.length) { log(`resent ${backlog.length} pending message(s) to ${me}`); event('resent', { name: me, count: backlog.length }); }
         return;
       }
 
@@ -138,7 +182,11 @@ export function startRelay({
 
       if (m.type === 'send') {
         const relay_ts = Date.now();
-        const ack = (status) => send(ws, { type: 'ack', msg_id: m.msg_id, status, relay_ts });
+        const ack = (status) => {
+          if (status === 'delivered') stats.delivered++; else if (status === 'queued') stats.queued++; else stats.rejected++;
+          event(status, { from: me, to: typeof m.to === 'string' ? m.to.slice(0, 32) : '?', hops: Number(m.hops) || 0 });
+          return send(ws, { type: 'ack', msg_id: m.msg_id, status, relay_ts });
+        };
         const s = sessions.get(me);
         const hops = Number(m.hops) || 0;
         if (typeof m.to !== 'string' || typeof m.text !== 'string' || typeof m.msg_id !== 'string' || typeof m.ts !== 'number') return ack('rejected_bad_request');
@@ -165,6 +213,7 @@ export function startRelay({
         sessions.delete(me);
         if (known.has(me)) { known.get(me).lastSeen = Date.now(); store.touch(me, Date.now()); }
         log(`- ${me}`);
+        event('disconnected', { name: me });
       }
     });
   });

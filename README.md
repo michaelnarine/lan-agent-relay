@@ -10,11 +10,23 @@ No cloud services carry the messages.
   It signs what it sends and verifies what it receives. Verified messages are pushed into the session as channel
   notifications, which wakes an idle session. Unverified messages are dropped.
 - `lib/auth.js`: Ed25519 keys, signatures, the allowlist, and receiver-side checks.
+- `lib/watchdog.js`: client-side liveness check. The shim reconnects if the relay goes quiet for 45 s, or straight away
+  after the machine wakes from sleep, which catches connections that died while the OS still reports them open.
 - `bin/comms`: launcher, `comms <name> [claude args...]`.
 - `bin/comms-admin`: enroll, trust, revoke, list, relay-init and pin.
 - `deploy/`: systemd user service for the relay (`install-relay-service.sh`) and the Windows startup
   script that keeps WSL running (`windows/comms-wsl-keepalive.vbs`).
 - `channel-test/`: the original channel push test.
+
+## Status page
+On the relay machine, open **https://localhost:8790/** in a browser. Your browser will warn about the self-signed
+certificate; the page footer shows its SHA-256 fingerprint to compare with `comms-admin list`. It shows:
+- enrolled machines, with online or offline status, when each was last seen, and its addresses;
+- each session, with its folder, connection time and how many messages are waiting for it;
+- totals, and recent activity such as connections, deliveries, queued and rejected messages, and refused logins.
+
+It refreshes every 3 s. It only answers requests from the relay machine itself and checks the `Host` header.
+It never shows message contents. JSON is available at `/api/status`.
 
 ## Security model
 - **Each machine has an Ed25519 key** (`~/.config/comms/machine.key`, mode 600). The private key never leaves the machine.
@@ -24,6 +36,8 @@ No cloud services carry the messages.
   doesn't trust the relay. It also rejects misdirected messages, messages more than 2 minutes in the future,
   messages more than 24 hours old, and replays. Seen ids are kept in `seen/<name>.json`.
 - **Transport is `wss://`** with a self-signed relay certificate. Each machine pins its SHA-256 fingerprint.
+- **Reconnects:** if a machine reconnects under a name it already holds (for example after sleep), the new connection
+  replaces the old one. A different machine can never take that name.
 - **Revocation:** `comms-admin revoke <label>` on the relay machine disconnects that machine within about 1 second.
 - **Limit:** a program running as your own user account on an enrolled machine can read that machine's key.
 

@@ -15,6 +15,7 @@ import {
   paths, loadPrivateKey, publicB64Of, keyId, parseAuthorizedKeys, authPayload, msgPayload,
   signB64, checkIncoming,
 } from '../lib/auth.js';
+import { createWatchdog } from '../lib/watchdog.js';
 
 const P = paths();
 const cfg = JSON.parse(readFileSync(P.config, 'utf8'));
@@ -67,20 +68,33 @@ const mcp = new Server(
   },
 );
 
+// Detects a dead connection the OS still reports as open (e.g. after the machine slept
+// and the relay dropped us): no relay traffic for 45 s, or a big timer gap = woke up.
+const watchdog = createWatchdog({
+  deadMs: Number(process.env.COMMS_DEAD_MS || 45_000),
+  tickMs: Number(process.env.COMMS_WATCHDOG_TICK_MS || 5_000),
+  wakeGapMs: Number(process.env.COMMS_WAKE_GAP_MS || 20_000),
+  onDead: (reason) => { err(`relay connection looks dead (${reason}); reconnecting`); backoff = 1000; ws?.terminate(); },
+});
+
 function connect() {
   if (fatal) return;
-  ws = new WebSocket(RELAY, { rejectUnauthorized: false }); // self-signed: we pin the fingerprint instead
-  ws.on('upgrade', (res) => {
+  const sock = new WebSocket(RELAY, { rejectUnauthorized: false }); // self-signed: we pin the fingerprint instead
+  ws = sock;
+  sock.on('upgrade', (res) => {
     const fp = res.socket.getPeerCertificate?.()?.fingerprint256;
-    if (fp !== RELAY_FP) { fatal = 'relay_cert_mismatch'; err(`relay certificate ${fp} does not match pinned ${RELAY_FP}; refusing`); ws.terminate(); }
+    if (fp !== RELAY_FP) { fatal = 'relay_cert_mismatch'; err(`relay certificate ${fp} does not match pinned ${RELAY_FP}; refusing`); sock.terminate(); }
   });
-  ws.on('open', () => ws.send(JSON.stringify({ type: 'hello', key_id: KEY_ID, name: NAME, machine: MACHINE, cwd: CWD })));
-  ws.on('message', (raw) => {
+  sock.on('open', () => { watchdog.arm(); sock.send(JSON.stringify({ type: 'hello', key_id: KEY_ID, name: NAME, machine: MACHINE, cwd: CWD })); });
+  sock.on('ping', () => watchdog.seen());
+  sock.on('pong', () => watchdog.seen());
+  sock.on('message', (raw) => {
+    watchdog.seen();
     let m;
     try { m = JSON.parse(raw); } catch { return; }
     if (m.type === 'challenge') {
       const sig = signB64(PRIV, authPayload({ nonce: m.nonce, relayFp: RELAY_FP, key_id: KEY_ID, name: NAME }));
-      return ws.send(JSON.stringify({ type: 'auth', sig }));
+      return sock.send(JSON.stringify({ type: 'auth', sig }));
     }
     if (m.type === 'welcome') { connected = true; backoff = 1000; err(`authenticated with ${RELAY} as ${m.label}`); return; }
     if (m.type === 'error') {
@@ -91,14 +105,17 @@ function connect() {
     if (m.type === 'ack' || m.type === 'sessions') { const key = m.msg_id || m.id; pending.get(key)?.(m); pending.delete(key); return; }
     if (m.type === 'deliver') return onDeliver(m);
   });
-  ws.on('close', (code) => {
+  sock.on('close', (code) => {
+    if (ws !== sock) return; // an older socket closing late
+    watchdog.disarm();
     connected = false;
     if (code === 4003) fatal = 'key_revoked';
+    if (code === 4001) { fatal = 'replaced_by_newer_session'; err('another session with this name on this machine took over; stopping'); }
     if (fatal) return;
     setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 30_000);
   });
-  ws.on('error', () => {}); // 'close' follows and handles the retry
+  sock.on('error', () => {}); // 'close' follows and handles the retry
 }
 
 // Tell the relay it can forget this message. Sent for accepted messages once they

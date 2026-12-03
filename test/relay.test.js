@@ -7,6 +7,12 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import WebSocket from 'ws';
 import { startRelay, isLanAddress } from '../relay/server.js';
+import { isLoopback } from '../relay/ui.js';
+import { createWatchdog } from '../lib/watchdog.js';
+import { get as httpsGet, createServer as createHttpsServer } from 'node:https';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
 import {
   newKeyPair, keyId, loadPrivateKey, parseAuthorizedKeys, authPayload, msgPayload, signB64,
   checkIncoming, MAX_AGE_MS, KEY_PREFIX,
@@ -138,10 +144,14 @@ test('relay rejects a send with a bad or altered signature', async () => {
   await a.close();
 });
 
-test('duplicate name and name held by another machine are refused', async () => {
+test('another machine cannot take a live or owned name; the same machine replaces its old connection', async () => {
   const a = await client('epsilon', A);
-  assert.equal((await client('epsilon', A)).first.error, 'name_taken');
-  await a.close();
+  assert.equal((await client('epsilon', B)).first.error, 'name_taken');
+  // Same machine reconnecting (e.g. after sleep): the new connection wins, the old one gets 4001.
+  const a2 = await client('epsilon', A);
+  assert.equal(a2.first.type, 'welcome');
+  assert.equal((await a.next((m) => m.type === 'closed')).code, 4001);
+  await a2.close();
   await new Promise((r) => setTimeout(r, 50));
   assert.equal((await client('epsilon', B)).first.error, 'name_owned_by_other_machine');
 });
@@ -263,4 +273,97 @@ test('queued messages and name ownership survive a relay restart', async () => {
   assert.equal(d.text, 'survive the restart');
   assert.equal(checkIncoming(d, { me: 'pi', keys: parseAuthorizedKeys(keysText()), seen: new Map() }).ok, true);
   await p2.close();
+});
+
+// ---- status page ----
+function get(path, host = `127.0.0.1:${relay.port()}`) {
+  return new Promise((resolve, reject) => {
+    httpsGet({ host: '127.0.0.1', port: relay.port(), path, rejectUnauthorized: false, headers: { host } }, (res) => {
+      let body = '';
+      res.on('data', (c) => (body += c));
+      res.on('end', () => resolve({ code: res.statusCode, headers: res.headers, body }));
+    }).on('error', reject);
+  });
+}
+
+test('status page serves HTML with a strict CSP, and JSON status without message text', async () => {
+  const a = await client('sigma', A);
+  const b = await client('tau', B);
+  await a.msg('tau', 'secret words that must not appear in status');
+  const page = await get('/');
+  assert.equal(page.code, 200);
+  assert.match(page.headers['content-security-policy'], /script-src 'self'/);
+  assert.match(page.body, /comms relay/);
+  const st = await get('/api/status');
+  assert.equal(st.code, 200);
+  const d = JSON.parse(st.body);
+  assert.deepEqual(d.machines.map((m) => m.label).sort(), ['mac', 'pc']);
+  const sigma = d.sessions.find((s) => s.name === 'sigma');
+  assert.equal(sigma.online, true);
+  assert.equal(sigma.label, 'pc');
+  assert.ok(d.machines.find((m) => m.label === 'pc').online >= 1);
+  assert.ok(d.events.some((e) => e.kind === 'delivered' && e.from === 'sigma' && e.to === 'tau'));
+  assert.ok(!st.body.includes('secret words'));
+  await a.close(); await b.close();
+});
+
+test('status page rejects foreign Host headers (DNS rebinding) and unknown paths', async () => {
+  assert.equal((await get('/api/status', 'evil.example:8790')).code, 421);
+  assert.equal((await get('/nope')).code, 404);
+  assert.ok(isLoopback('127.0.0.1') && isLoopback('::1') && !isLoopback('10.0.0.44'));
+});
+
+// ---- client-side liveness ----
+test('watchdog fires when the relay goes silent, and on wake from sleep, but not while traffic flows', async () => {
+  const fired = [];
+  const w = createWatchdog({ deadMs: 150, tickMs: 20, wakeGapMs: 10_000, onDead: (r) => fired.push(r) });
+  w.arm();
+  const feed = setInterval(() => w.seen(), 30);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(fired, []);
+  clearInterval(feed);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(fired, ['relay_silent']);
+  w.stop();
+
+  let t = 0; const woke = [];
+  const w2 = createWatchdog({ deadMs: 60_000, tickMs: 20, wakeGapMs: 1000, now: () => t, onDead: (r) => woke.push(r) });
+  w2.arm();
+  t = 50_000; // the clock jumps as if the machine slept
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(woke, ['woke_from_sleep']);
+  w2.stop();
+});
+
+test('the real shim reconnects when the relay goes silent (half-open socket after sleep)', async () => {
+  // A fake relay that logs the shim in, then never sends anything again: no pings, no messages.
+  const home = mkdtempSync(join(tmpdir(), 'comms-shim-'));
+  writeFileSync(join(home, 'machine.key'), A.priv.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  writeFileSync(join(home, 'authorized_keys'), `${A.line}\n`);
+  const fp = relay.fingerprint;
+  const server = createHttpsServer({ cert: readFileSync(certFile), key: readFileSync(keyFile) });
+  const wss = new WebSocketServer({ server });
+  let logins = 0;
+  wss.on('connection', (ws) => ws.on('message', (raw) => {
+    const m = JSON.parse(raw);
+    if (m.type === 'hello') ws.send(JSON.stringify({ type: 'challenge', nonce: 'n' }));
+    if (m.type === 'auth') { logins++; ws.send(JSON.stringify({ type: 'welcome', name: 'shimtest', label: 'pc', sessions: [] })); }
+  }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ relayUrl: `wss://127.0.0.1:${server.address().port}`, relayCertFingerprint: fp }));
+  const shim = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../shim/server.js', import.meta.url))], {
+    env: { ...process.env, COMMS_HOME: home, COMMS_NAME: 'shimtest', COMMS_STARTUP_GRACE_MS: '0', COMMS_DEAD_MS: '400', COMMS_WATCHDOG_TICK_MS: '50' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  shim.stderr.on('data', (c) => (stderr += c));
+  const rpc = (o) => shim.stdin.write(JSON.stringify(o) + '\n');
+  rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+  rpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const deadline = Date.now() + 5000;
+  while (logins < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  shim.kill();
+  wss.close(); server.close();
+  assert.ok(logins >= 2, `expected a reconnect, got ${logins} login(s). stderr:\n${stderr}`);
+  assert.match(stderr, /looks dead \(relay_silent\)/);
 });
