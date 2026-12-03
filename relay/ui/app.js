@@ -27,6 +27,7 @@ function duration(ms) {
   const h = Math.floor(m / 60);
   return h < 48 ? `${h} h ${m % 60} min` : `${Math.floor(h / 24)} days ${h % 24} h`;
 }
+const bytes = (n) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GB` : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const full = (ms) => (ms ? new Date(ms).toLocaleString() : '');
 
@@ -36,6 +37,12 @@ const EVENT_TEXT = {
   unknown_recipient: ['warn', 'Unknown recipient'], unknown_key: ['bad', 'Unknown key refused'],
   bad_signature: ['bad', 'Bad signature refused'], refused_non_lan: ['bad', 'Non-LAN refused'], revoked: ['bad', 'Key revoked'],
   forgotten: ['off', 'Session forgotten'],
+  transfer_offered: ['off', 'File offered'], transfer_resumed: ['warn', 'File resumed'], transfer_done: ['ok', 'File delivered'],
+  transfer_failed: ['bad', 'File failed'], transfer_aborted: ['warn', 'File interrupted'], transfer_rejected: ['bad', 'File refused'],
+};
+const TRANSFER_STATE = {
+  offered: ['off', 'Waiting for receiver'], accepted: ['ok', 'Sending'], done: ['ok', 'Delivered'],
+  failed: ['bad', 'Failed'], aborted: ['warn', 'Interrupted'], rejected: ['bad', 'Refused'],
 };
 function eventDetail(e) {
   switch (e.kind) {
@@ -47,6 +54,8 @@ function eventDetail(e) {
     case 'bad_signature': return `${e.name} from ${e.addr}`;
     case 'refused_non_lan': return e.addr;
     case 'revoked': return e.name;
+    case 'transfer_offered': case 'transfer_done': case 'transfer_failed': case 'transfer_aborted': case 'transfer_rejected': case 'transfer_resumed':
+      return `${e.name} (${bytes(e.size)}) ${e.from} → ${e.to}${e.offset ? `, from ${bytes(e.offset)}` : ''}${e.secs != null && e.kind === 'transfer_done' ? ` in ${e.secs} s` : ''}${e.reason ? ` · ${e.reason.replace(/_/g, ' ')}` : ''}`;
     case 'forgotten': return `${e.name}${e.dropped ? ` (${e.dropped} waiting message(s) discarded)` : ''}`;
     default: return e.from ? `${e.from} → ${e.to}${e.hops ? ` (hops ${e.hops})` : ''}` : '';
   }
@@ -87,6 +96,25 @@ function render(d) {
     el('td', { title: full(s.online ? s.since : s.lastSeen) }, s.online ? `since ${clock(s.since)}` : ago(s.lastSeen, now)),
     el('td', { class: 'mono' }, s.addr ?? '—'),
     el('td', { class: 'num' }, s.pending ? pill('warn', s.pending) : '0'))) : [el('tr', {}, el('td', { colSpan: 8, class: 'empty' }, 'No sessions have registered yet.'))]));
+
+  const tr = [...d.transfers.active, ...d.transfers.recent];
+  $('transfers').replaceChildren(...(tr.length ? tr.map((t) => {
+    const [kind, label] = TRANSFER_STATE[t.state] ?? ['off', t.state];
+    const pct = t.size ? Math.floor((t.forwarded / t.size) * 100) : 100;
+    const end = t.endedAt ?? now;
+    const secs = Math.max((end - (t.acceptedAt ?? t.startedAt)) / 1000, 0.001);
+    const moved = t.forwarded - (t.resumedFrom || 0);
+    const speed = t.acceptedAt && moved > 0 ? `${bytes(moved / secs)}/s` : '—';
+    const bar = el('progress', { max: 100, value: pct });
+    bar.setAttribute('aria-label', `${pct}%`);
+    return el('tr', {},
+      el('td', {}, pill(kind, label), t.reason ? el('span', { class: 'sub' }, t.reason.replace(/_/g, ' ')) : ''),
+      el('td', {}, el('strong', {}, t.name), el('span', { class: 'sub' }, bytes(t.size))),
+      el('td', {}, `${t.from} → ${t.to}`),
+      el('td', {}, `${bytes(t.forwarded)} · ${pct}%`, bar, t.resumedFrom ? el('span', { class: 'sub' }, `resumed from ${bytes(t.resumedFrom)}`) : ''),
+      el('td', { class: 'num' }, speed),
+      el('td', { title: full(t.startedAt) }, clock(t.startedAt), el('span', { class: 'sub' }, t.endedAt ? `took ${duration(t.endedAt - t.startedAt)}` : `running ${duration(now - t.startedAt)}`)));
+  }) : [el('tr', {}, el('td', { colSpan: 6, class: 'empty' }, 'No file transfers since the relay started.'))]));
 
   $('events').replaceChildren(...(d.events.length ? d.events.map((e) => {
     const [kind, label] = EVENT_TEXT[e.kind] ?? (e.kind.startsWith('rejected') ? ['bad', `Rejected: ${e.kind.replace('rejected_', '').replace(/_/g, ' ')}`] : ['off', e.kind]);

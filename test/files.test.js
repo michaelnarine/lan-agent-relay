@@ -1,7 +1,7 @@
 // File transfer tests: npm test
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync, mkdirSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import { startRelay } from '../relay/server.js';
 import { newKeyPair, keyId, loadPrivateKey, parseAuthorizedKeys, signB64, authPayload, KEY_PREFIX } from '../lib/auth.js';
-import { filePayload, encodeChunk, decodeChunk, checkOffer, IncomingFile, safeName, newTransferId, ACK_EVERY } from '../lib/files.js';
+import { filePayload, encodeChunk, decodeChunk, checkOffer, IncomingFile, safeName, newTransferId, prunePartials, ACK_EVERY } from '../lib/files.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'comms-files-'));
 const certFile = join(dir, 'relay.crt');
@@ -114,6 +114,38 @@ async function rawClient(name, m, channel = 'control') {
   return { ws, first, next, msgs, json: (o) => ws.send(JSON.stringify(o)) };
 }
 
+test('IncomingFile keeps a partial after a dropped connection and resumes it; other failures discard', async () => {
+  const inbox = mkdtempSync(join(tmpdir(), 'inbox-'));
+  const data = randomBytes(3 * 1024 * 1024 + 777);
+  const first = new IncomingFile(offerFrom(A, { data, name: 'big.bin' }), { inbox });
+  assert.equal(await first.open(), null);
+  await first.write(0, data.subarray(0, 1024 * 1024));
+  assert.deepEqual(await first.fail('connection_lost'), { ok: false, reason: 'connection_lost', kept: 1024 * 1024 });
+  assert.equal(readdirSync(join(inbox, '.partial')).length, 2); // .part + .json
+  // A different file from the same sender does not pick up that partial.
+  const other = new IncomingFile(offerFrom(A, { data: Buffer.from('other') }), { inbox }); await other.open();
+  assert.equal(other.received, 0); await other.fail('rejected');
+  // Same file again (new transfer id, new offer): resumes at 1 MiB, re-hashes, finishes intact.
+  const again = new IncomingFile(offerFrom(A, { data, name: 'big.bin' }), { inbox });
+  await again.open();
+  assert.equal(again.received, 1024 * 1024);
+  const r = await again.write(1024 * 1024, data.subarray(1024 * 1024));
+  assert.equal(r.ok, true);
+  assert.equal(r.resumedFrom, 1024 * 1024);
+  assert.ok(readFileSync(r.path).equals(data));
+  assert.deepEqual(readdirSync(join(inbox, '.partial')), []);
+  // A partial whose sidecar doesn't match (e.g. truncated metadata) is thrown away, not trusted.
+  const x = new IncomingFile(offerFrom(A, { data }), { inbox }); await x.open(); await x.write(0, data.subarray(0, 100)); await x.fail('stalled');
+  writeFileSync(x.meta, '{"from":"alpha","size":1}');
+  const y = new IncomingFile(offerFrom(A, { data }), { inbox }); await y.open();
+  assert.equal(y.received, 0); await y.fail('rejected');
+  // Stale partials are pruned.
+  const z = new IncomingFile(offerFrom(A, { data }), { inbox }); await z.open(); await z.fail('stalled');
+  const old = Date.now() / 1000 - 10 * 86400;
+  for (const f of readdirSync(join(inbox, '.partial'))) utimesSync(join(inbox, '.partial', f), old, old);
+  assert.equal(await prunePartials(inbox), 2);
+});
+
 test('relay: data connection needs a live session of the same machine, and out-of-order chunks abort', async () => {
   assert.equal((await rawClient('ghost', A, 'data')).first.error, 'no_control_session');
   const a = await rawClient('alpha', A); const ad = await rawClient('alpha', A, 'data');
@@ -146,14 +178,13 @@ test('relay: offers to an offline or unknown session are refused', async () => {
 });
 
 // ---- end to end: two real shims, two machine keys, one real relay ----
-function startShim(name, m) {
-  const home = mkdtempSync(join(tmpdir(), `shim-${name}-`));
+function startShim(name, m, home = mkdtempSync(join(tmpdir(), `shim-${name}-`)), env = {}) {
   writeFileSync(join(home, 'machine.key'), m.pem, { mode: 0o600 });
   writeFileSync(join(home, 'authorized_keys'), `${A.line}\n${B.line}\n`);
   writeFileSync(join(home, 'config.json'), JSON.stringify({ relayUrl: `wss://127.0.0.1:${relay.port()}`, relayCertFingerprint: relay.fingerprint }));
   const inbox = join(home, 'inbox');
   const p = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../shim/server.js', import.meta.url))], {
-    env: { ...process.env, COMMS_HOME: home, COMMS_NAME: name, COMMS_INBOX: inbox, COMMS_CWD: home, COMMS_STARTUP_GRACE_MS: '0' },
+    env: { ...process.env, COMMS_HOME: home, COMMS_NAME: name, COMMS_INBOX: inbox, COMMS_CWD: home, COMMS_STARTUP_GRACE_MS: '0', ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let buf = '';
@@ -206,5 +237,43 @@ test('end to end: a file (12 MB, or COMMS_E2E_MB) goes pc -> mac through the rel
     // Refusals come back as tool errors.
     assert.match((await pc.call('send_file', { to: 'macsession', path: 'nope.bin' })).content[0].text, /No such file/);
     assert.match((await pc.call('send_file', { to: 'nobody', path: 'out/dataset.bin' })).content[0].text, /unknown_recipient/);
+  } finally { pc.p.kill(); mac.p.kill(); }
+});
+
+test('end to end: the receiver restarts mid-transfer and the sender resumes where it stopped', { timeout: 90_000 }, async () => {
+  const fast = { COMMS_RESUME_DELAY_MS: '300' };
+  const pc = startShim('pcresume', A, undefined, fast);
+  let mac = startShim('macresume', B);
+  const macHome = mac.home;
+  try {
+    await pc.init(); await mac.init();
+    await pc.until(() => /authenticated/.test(pc.stderr()));
+    await mac.until(() => /authenticated/.test(mac.stderr()));
+    await new Promise((r) => setTimeout(r, 300));
+    const data = randomBytes(300 * 1024 * 1024);
+    writeFileSync(join(pc.home, 'big.bin'), data);
+    const r = await pc.call('send_file', { to: 'macresume', path: 'big.bin' });
+    assert.ok(!r.isError, r.content[0].text);
+    // Kill the receiving session once part of the file is on disk.
+    const partialDir = join(mac.inbox, '.partial');
+    const partSize = () => { try { const f = readdirSync(partialDir).find((n) => n.endsWith('.part')); return f ? statSync(join(partialDir, f)).size : 0; } catch { return 0; } };
+    await mac.until(() => partSize() > 40 * 1024 * 1024, 30_000);
+    mac.p.kill('SIGKILL');
+    await new Promise((r) => setTimeout(r, 300));
+    const kept = partSize();
+    assert.ok(kept > 0 && kept < data.length, `kept ${kept}`);
+    await pc.until(() => /interrupted .*will resume/.test(pc.stderr()), 10_000);
+    // Same machine, same inbox, new session process.
+    mac = startShim('macresume', B, macHome);
+    await mac.init();
+    await mac.until(() => mac.notes.some((n) => n.meta.event === 'file_received'), 60_000);
+    await pc.until(() => pc.notes.some((n) => n.meta.event === 'file_delivered'), 30_000);
+    assert.ok(readFileSync(join(mac.inbox, 'pcresume', 'big.bin')).equals(data));
+    const rec = mac.notes.find((n) => n.meta.event === 'file_received');
+    assert.match(rec.content, /resumed: .* was already here/);
+    assert.match(pc.notes.find((n) => n.meta.event === 'file_delivered').content, /interrupted 1 time\(s\) and resumed from/);
+    const done = relay.status().transfers.recent.find((t) => t.to === 'macresume' && t.state === 'done');
+    assert.ok(done.resumedFrom > 0 && done.resumedFrom <= kept, `resumedFrom ${done.resumedFrom}, kept ${kept}`);
+    assert.deepEqual(readdirSync(partialDir), []);
   } finally { pc.p.kill(); mac.p.kill(); }
 });

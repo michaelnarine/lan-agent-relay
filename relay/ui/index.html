@@ -54,6 +54,11 @@ th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: 
 tr:last-child td { border-bottom: 0; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .empty { padding: 14px; color: var(--muted); }
+progress { width: 100%; min-width: 7rem; height: 8px; border: 0; border-radius: 4px; background: var(--off-soft); overflow: hidden; appearance: none; display: block; margin-top: 4px; }
+progress::-webkit-progress-bar { background: var(--off-soft); }
+progress::-webkit-progress-value { background: var(--ok); }
+progress::-moz-progress-bar { background: var(--ok); }
+td .sub { display: block; color: var(--muted); font-size: 0.8rem; }
 footer { font-size: 0.82rem; color: var(--muted); overflow-wrap: anywhere; }
 </style>
 </head>
@@ -83,6 +88,16 @@ footer { font-size: 0.82rem; color: var(--muted); overflow-wrap: anywhere; }
       <table>
         <thead><tr><th>Status</th><th>Session</th><th>Machine</th><th>Host</th><th>Folder</th><th>Connected / last seen</th><th>Address</th><th class="num">Waiting</th></tr></thead>
         <tbody id="sessions"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-transfers">
+    <h2 id="h-transfers">File transfers <span class="muted meta">(in progress, then the last 20; the relay forwards files without storing them)</span></h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Status</th><th>File</th><th>From → to</th><th>Progress</th><th class="num">Speed</th><th>Started</th></tr></thead>
+        <tbody id="transfers"></tbody>
       </table>
     </div>
   </section>

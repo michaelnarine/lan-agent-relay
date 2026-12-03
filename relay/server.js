@@ -96,7 +96,7 @@ export function startRelay({
 
   // --- file transfers: the relay checks and forwards, it never stores file data ---
   const publicTransfer = (t) => ({ id: t.id, from: t.from, to: t.to, name: t.name, size: t.size, forwarded: t.forwarded, acked: t.acked,
-    state: t.state, reason: t.reason ?? null, startedAt: t.startedAt, endedAt: t.endedAt ?? null });
+    resumedFrom: t.resumedFrom ?? 0, acceptedAt: t.acceptedAt ?? null, state: t.state, reason: t.reason ?? null, startedAt: t.startedAt, endedAt: t.endedAt ?? null });
   function endTransfer(t, state, reason) {
     if (!transfers.has(t.id)) return;
     Object.assign(t, { state, reason, endedAt: Date.now() });
@@ -272,10 +272,17 @@ export function startRelay({
         // From the recipient, about a transfer offered to it; forwarded to the sender.
         const t = transfers.get(m.transfer_id);
         if (!t || t.to !== me) return;
-        if (m.type === 'file_accept') { if (t.state !== 'offered') return; t.state = 'accepted'; t.lastAt = Date.now(); }
+        if (m.type === 'file_accept') {
+          if (t.state !== 'offered') return;
+          // The receiver may already hold the start of this file from an interrupted attempt.
+          const offset = m.offset ?? 0;
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > t.size) return abortTransfer(t, 'bad_offset');
+          Object.assign(t, { state: 'accepted', lastAt: Date.now(), acceptedAt: Date.now(), forwarded: offset, acked: offset, resumedFrom: offset });
+          if (offset) event('transfer_resumed', { from: t.from, to: t.to, name: t.name, size: t.size, offset });
+        }
         if (m.type === 'file_ack') { t.acked = Number(m.received) || 0; t.lastAt = Date.now(); }
         const sender = sessions.get(t.from);
-        if (sender) send(sender.ws, { type: m.type, transfer_id: t.id, received: m.received, ok: m.ok, reason: m.reason, path_name: m.path_name, sha256: m.sha256 });
+        if (sender) send(sender.ws, { type: m.type, transfer_id: t.id, received: m.received, offset: m.type === 'file_accept' ? t.resumedFrom : undefined, ok: m.ok, reason: m.reason, path_name: m.path_name, sha256: m.sha256 });
         if (m.type === 'file_reject') endTransfer(t, 'rejected', String(m.reason || 'rejected'));
         if (m.type === 'file_done') endTransfer(t, m.ok ? 'done' : 'failed', m.ok ? undefined : String(m.reason || 'failed'));
         return;
@@ -346,6 +353,7 @@ export function startRelay({
   return {
     fingerprint,
     reloadKeys,
+    status,
     store,
     ready: new Promise((r) => https.on('listening', r)),
     port: () => https.address().port,

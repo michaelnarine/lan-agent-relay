@@ -63,7 +63,9 @@ It never shows message contents. JSON is available at `/api/status`.
 - The relay checks each chunk belongs to an accepted transfer and arrives in order, and forwards it. It never stores file data. Both sessions must be online.
 - Received files go to `~/comms-inbox/<sender>/` (override with `COMMS_INBOX`). Names are cleaned, existing files are never overwritten, partial files are deleted on failure, and free space is checked first. The size limit is 20 GiB (`COMMS_MAX_FILE_BYTES`).
 - `send_file` always asks for permission, unlike `send`/`reply`; the launcher sets an `ask` rule, which also overrides auto mode, so a message from another session can't get Claude to send files without you agreeing. `COMMS_SEND_ROOTS=/path/a:/path/b` limits which folders can be sent from.
-- Not yet: resuming an interrupted transfer, or holding a file for an offline machine.
+- Resume: if a transfer is interrupted (connection lost, a machine slept, either session restarted), the receiver keeps the partial file in `~/comms-inbox/.partial/`, keyed by sender and SHA-256. The sender retries automatically with backoff (10 attempts within 30 minutes; `COMMS_RESUME_ATTEMPTS`, `COMMS_RESUME_WINDOW_MS`), and sending the same file again later also resumes. The receiver re-hashes what it already has, so the final SHA-256 check still covers the whole file. Partial files older than 7 days are deleted (`COMMS_PARTIAL_DAYS`).
+- The status page has a file transfers panel: progress, speed, where a transfer resumed, and why one failed.
+- Not yet: holding a file for an offline machine.
 
 ## Housekeeping (on the relay machine)
 - `bin/comms-admin sessions`: list every session name the relay knows, online or offline, with when it was last seen
