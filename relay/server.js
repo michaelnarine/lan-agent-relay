@@ -6,7 +6,7 @@
 import '../lib/env.js';
 import { WebSocketServer } from 'ws';
 import { createServer } from 'node:https';
-import { readFileSync, watchFile, unwatchFile } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, watchFile, unwatchFile } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { openStore } from './store.js';
@@ -38,6 +38,7 @@ export function startRelay({
   host = '127.0.0.1', port = 8790,
   certFile = paths().relayCert, keyFile = paths().relayKey, keysFile = paths().authorizedKeys,
   dbFile = join(paths().dir, 'relay.db'),
+  tokenFile = join(paths().dir, 'admin.token'),
   log = console.log,
 } = {}) {
   const certPem = readFileSync(certFile, 'utf8');
@@ -54,7 +55,11 @@ export function startRelay({
   const event = (kind, detail = {}) => { events.push({ at: Date.now(), kind, ...detail }); if (events.length > 200) events.shift(); };
 
   const https = createServer({ cert: certPem, key: readFileSync(keyFile) });
-  https.on('request', (req, res) => serveUi(req, res, status));
+  // Local admin token for comms-admin (forget/prune). New on every start, mode 600.
+  const adminToken = randomBytes(32).toString('hex');
+  writeFileSync(tokenFile, adminToken + '\n', { mode: 0o600 });
+  chmodSync(tokenFile, 0o600);
+  https.on('request', (req, res) => serveUi(req, res, status, { token: adminToken, forget: adminForget }));
   const wss = new WebSocketServer({ server: https });
   const send = (ws, obj) => ws.readyState === 1 && ws.send(JSON.stringify(obj));
 
@@ -72,6 +77,18 @@ export function startRelay({
   }
 
   function forget(name) { known.delete(name); store.forget(name); }
+
+  // Remove a stale session name (comms-admin forget/prune). Refuses names that are online.
+  // Messages waiting for that name are discarded; messages it sent to others are kept.
+  function adminForget(name) {
+    if (!known.has(name)) return { name, result: 'unknown' };
+    if (sessions.has(name)) return { name, result: 'online' };
+    const dropped = store.pendingCount(name);
+    forget(name);
+    log(`forgot ${name} (${dropped} waiting message(s) discarded)`);
+    event('forgotten', { name, dropped });
+    return { name, result: 'forgotten', dropped };
+  }
 
   // Snapshot for the status page (loopback only). Metadata only, no message text.
   function status() {

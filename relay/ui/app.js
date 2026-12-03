@@ -35,6 +35,7 @@ const EVENT_TEXT = {
   resent: ['ok', 'Resent waiting messages'], delivered: ['ok', 'Delivered'], queued: ['warn', 'Queued'],
   unknown_recipient: ['warn', 'Unknown recipient'], unknown_key: ['bad', 'Unknown key refused'],
   bad_signature: ['bad', 'Bad signature refused'], refused_non_lan: ['bad', 'Non-LAN refused'], revoked: ['bad', 'Key revoked'],
+  forgotten: ['off', 'Session forgotten'],
 };
 function eventDetail(e) {
   switch (e.kind) {
@@ -46,6 +47,7 @@ function eventDetail(e) {
     case 'bad_signature': return `${e.name} from ${e.addr}`;
     case 'refused_non_lan': return e.addr;
     case 'revoked': return e.name;
+    case 'forgotten': return `${e.name}${e.dropped ? ` (${e.dropped} waiting message(s) discarded)` : ''}`;
     default: return e.from ? `${e.from} → ${e.to}${e.hops ? ` (hops ${e.hops})` : ''}` : '';
   }
 }

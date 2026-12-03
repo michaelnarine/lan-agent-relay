@@ -54,6 +54,17 @@ It never shows message contents. JSON is available at `/api/status`.
    `deploy/windows/comms-wsl-keepalive.vbs` to the Windows Startup folder so WSL runs from logon.
 6. Start sessions: `bin/comms alpha`, `bin/comms beta`.
 
+## Housekeeping (on the relay machine)
+- `bin/comms-admin sessions`: list every session name the relay knows, online or offline, with when it was last seen
+  and how many messages are waiting for it.
+- `bin/comms-admin forget <name>...`: remove stale names, such as one-off test sessions. Online sessions are refused.
+  Messages waiting for a forgotten name are discarded, and the name becomes free to use again.
+- `bin/comms-admin prune [days]`: forget every session that has been offline for more than `days` (default 7).
+
+These commands talk to the running relay over `https://localhost`. They check its certificate against `relay.crt`
+and authenticate with `admin.token`, which the relay rewrites on every start, readable only by you. A web page in
+your browser therefore can't trigger them.
+
 Tests: `npm test`.
 
 ## Notes

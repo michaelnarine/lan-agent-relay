@@ -6,10 +6,15 @@
 //   comms-admin list                    show enrolled keys
 //   comms-admin relay-init [host]       (relay machine) create the TLS cert; prints its fingerprint
 //   comms-admin pin <wss-url> <fingerprint>   (every machine) point at the relay and pin its cert
+//   comms-admin sessions                (relay machine) list sessions known to the running relay
+//   comms-admin forget <name>...        (relay machine) remove stale session names (must be offline)
+//   comms-admin prune [days]            (relay machine) forget sessions offline longer than [days] (default 7)
 // Files live in ~/.config/comms (or $COMMS_HOME).
 import '../lib/env.js';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { request as httpsRequest } from 'node:https';
+import { join } from 'node:path';
 import { hostname } from 'node:os';
 import {
   paths, newKeyPair, keyId, parseAuthorizedKeys, certFingerprint, KEY_PREFIX,
@@ -33,7 +38,44 @@ function addKeyLine(line) {
   return id;
 }
 
+
+// Talk to the relay running on this machine (sessions/forget/prune). Verifies the relay's
+// certificate against this machine's relay.crt before sending the admin token.
+function relayApi(method, path, body) {
+  const port = Number(process.env.COMMS_RELAY_PORT || 8790);
+  const want = certFingerprint(readFileSync(P.relayCert, 'utf8'));
+  const headers = { host: `localhost:${port}` };
+  if (method === 'POST') {
+    const tokenFile = join(P.dir, 'admin.token');
+    if (!existsSync(tokenFile)) die(`no ${tokenFile}; is the relay running on this machine?`);
+    headers.authorization = `Bearer ${readFileSync(tokenFile, 'utf8').trim()}`;
+    headers['content-type'] = 'application/json';
+  }
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest({ host: '127.0.0.1', port, path, method, headers, rejectUnauthorized: false }, (res) => {
+      let data = '';
+      res.on('data', (c) => (data += c));
+      res.on('end', () => (res.statusCode === 200 ? resolve(JSON.parse(data)) : reject(new Error(`relay answered ${res.statusCode}: ${data.trim()}`))));
+    });
+    req.on('socket', (sock) => sock.on('secureConnect', () => {
+      if (sock.getPeerCertificate().fingerprint256 !== want) { req.destroy(new Error('the server on this port is not this machine\'s relay (certificate mismatch)')); }
+    }));
+    req.on('error', (e) => reject(e.code === 'ECONNREFUSED' ? new Error(`no relay on port ${port}; is it running?`) : e));
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+}
+const ago = (ms) => { if (!ms) return 'never'; const m = Math.round((Date.now() - ms) / 60000); return m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
+async function forgetNames(names) {
+  const { results } = await relayApi('POST', '/api/forget', { names });
+  for (const r of results) {
+    if (r.result === 'forgotten') console.log(`forgot ${r.name}${r.dropped ? ` (${r.dropped} waiting message(s) discarded)` : ''}`);
+    else if (r.result === 'online') console.log(`kept ${r.name}: it is online right now (stop that session first)`);
+    else console.log(`no session named ${r.name}`);
+  }
+}
+
 const [cmd, ...args] = process.argv.slice(2);
+try {
 switch (cmd) {
   case 'enroll': {
     if (existsSync(P.machineKey)) die(`${P.machineKey} already exists; this machine is enrolled. Use "list" to see its key.`);
@@ -97,6 +139,29 @@ switch (cmd) {
     console.log(`pinned ${url} ${fp}`);
     break;
   }
+  case 'sessions': {
+    const d = await relayApi('GET', '/api/status');
+    for (const x of d.sessions.sort((a, b) => b.online - a.online || b.lastSeen - a.lastSeen)) {
+      console.log(`${x.online ? 'online ' : 'offline'}  ${x.name.padEnd(20)} ${x.label.padEnd(12)} ${(x.online ? 'now' : ago(x.lastSeen)).padEnd(14)} waiting ${x.pending}  ${x.cwd}`);
+    }
+    break;
+  }
+  case 'forget': {
+    if (!args.length) die('usage: comms-admin forget <name>...');
+    await forgetNames(args);
+    break;
+  }
+  case 'prune': {
+    const days = args[0] === undefined ? 7 : Number(args[0]);
+    if (!(days >= 0)) die('usage: comms-admin prune [days]');
+    const d = await relayApi('GET', '/api/status');
+    const stale = d.sessions.filter((x) => !x.online && Date.now() - (x.lastSeen || 0) > days * 86_400_000).map((x) => x.name);
+    if (!stale.length) { console.log(`no sessions offline for more than ${days} day(s)`); break; }
+    await forgetNames(stale);
+    break;
+  }
   default:
-    console.log(readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 9).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+    console.log(readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 12).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
 }
+} catch (e) { die(`comms-admin: ${e.message}`); }
+

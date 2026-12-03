@@ -9,8 +9,10 @@ import WebSocket from 'ws';
 import { startRelay, isLanAddress } from '../relay/server.js';
 import { isLoopback } from '../relay/ui.js';
 import { createWatchdog } from '../lib/watchdog.js';
-import { get as httpsGet, createServer as createHttpsServer } from 'node:https';
-import { spawn } from 'node:child_process';
+import { get as httpsGet, request as httpsRequest, createServer as createHttpsServer } from 'node:https';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import {
@@ -43,7 +45,7 @@ before(async () => {
 after(() => relay.close());
 
 async function boot() {
-  relay = startRelay({ host: '127.0.0.1', port: 0, certFile, keyFile, keysFile, dbFile, log: () => {} });
+  relay = startRelay({ host: '127.0.0.1', port: 0, certFile, keyFile, keysFile, dbFile, tokenFile: join(dir, 'admin.token'), log: () => {} });
   await relay.ready;
   url = `wss://127.0.0.1:${relay.port()}`;
 }
@@ -366,4 +368,50 @@ test('the real shim reconnects when the relay goes silent (half-open socket afte
   wss.close(); server.close();
   assert.ok(logins >= 2, `expected a reconnect, got ${logins} login(s). stderr:\n${stderr}`);
   assert.match(stderr, /looks dead \(relay_silent\)/);
+});
+
+// ---- removing stale sessions ----
+function post(path, body, token) {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest({ host: '127.0.0.1', port: relay.port(), path, method: 'POST', rejectUnauthorized: false,
+      headers: { host: `localhost:${relay.port()}`, 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) } }, (res) => {
+      let data = '';
+      res.on('data', (c) => (data += c));
+      res.on('end', () => resolve({ code: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify(body));
+  });
+}
+
+test('forget needs the admin token, refuses online names, and discards waiting messages', async () => {
+  const token = readFileSync(join(dir, 'admin.token'), 'utf8').trim();
+  assert.equal((await post('/api/forget', { names: ['x'] })).code, 401);
+  assert.equal((await post('/api/forget', { names: ['x'] }, 'wrong')).code, 401);
+  const live = await client('upsilon', A);
+  const gone = await client('phi', B);
+  await gone.close();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await live.msg('phi', 'for a session that will be forgotten')).status, 'queued');
+  const r = JSON.parse((await post('/api/forget', { names: ['upsilon', 'phi', 'nobody'] }, token)).body).results;
+  assert.deepEqual(r, [{ name: 'upsilon', result: 'online' }, { name: 'phi', result: 'forgotten', dropped: 1 }, { name: 'nobody', result: 'unknown' }]);
+  assert.equal((await live.msg('phi', 'again')).status, 'unknown_recipient');
+  // The name is free again, even for another machine.
+  const taken = await client('phi', A);
+  assert.equal(taken.first.type, 'welcome');
+  await live.close(); await taken.close();
+});
+
+test('comms-admin sessions / forget / prune work against the running relay', async () => {
+  // Async on purpose: the relay runs in this process, so a blocking exec would deadlock.
+  const run = async (...args) => (await execFileAsync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../bin/comms-admin', import.meta.url)), ...args],
+    { env: { ...process.env, COMMS_HOME: dir, COMMS_RELAY_PORT: String(relay.port()) }, encoding: 'utf8', timeout: 10_000 })).stdout;
+  const c = await client('chi', B);
+  await c.close();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.match(await run('sessions'), /offline\s+chi\s+mac/);
+  assert.match(await run('forget', 'chi'), /forgot chi/);
+  assert.doesNotMatch(await run('sessions'), /\bchi\b/);
+  assert.match(await run('prune', '0'), /forgot|no sessions/);
+  assert.doesNotMatch(await run('sessions'), /^offline/m);
 });
